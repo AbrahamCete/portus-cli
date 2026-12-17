@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -24,44 +25,108 @@ const (
 
 	defaultRequestTimeout = 15 * time.Second
 	defaultRetryDelay     = 300 * time.Millisecond
+	maxRetryAfterSleep    = 5 * time.Second
 	defaultCacheTTL       = 10 * time.Minute
 	maxResponseBytes      = 16 << 20 // 16 MiB safety cap
 	maxRedirects          = 5
 	defaultUserAgent      = "portus-cli/0.1"
 )
 
+// errRedirectPolicy tags terminal redirect violations so they are never retried (M6, L13).
+var errRedirectPolicy = errors.New("redirect policy violation")
+
 // Client is a public, keyless HTTP client for Puertos del Estado (Portus & SIMO).
 type Client struct {
 	portusBaseURL string
 	simoBaseURL   string
+	configErr     error
 	httpClient    *http.Client
 	retryDelay    time.Duration
 	cacheTTL      time.Duration
 	userAgent     string
+	nowFunc       func() time.Time
 
 	mu            sync.Mutex
 	cachedPlaces  []Place
 	placesExpires time.Time
+	placesGen     uint64
 }
 
 // Option customizes a Client.
 type Option func(*Client)
 
-// WithPortusBaseURL overrides the Portus API base URL.
-func WithPortusBaseURL(u string) Option {
-	return func(c *Client) {
-		if trimmed := strings.TrimRight(strings.TrimSpace(u), "/"); trimmed != "" {
-			c.portusBaseURL = trimmed
+// ValidateBaseURL validates an upstream base URL (absolute http/https, valid host & port,
+// no userinfo/credentials, no query/fragment, no IPv6 zone scopes). When loopbackOnly is
+// true, only localhost, 127.0.0.1, or ::1 are accepted.
+func ValidateBaseURL(name, raw string, loopbackOnly bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", &ValidationError{Message: fmt.Sprintf("%s must not be empty", name)}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: must be an absolute http(s) URL", name)}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: scheme must be http or https", name)}
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: missing host", name)}
+	}
+	if u.User != nil {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: credentials/userinfo are not allowed in base URL", name)}
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: query and fragment are not allowed in base URL", name)}
+	}
+	if strings.Contains(u.Host, "%") {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: scoped IPv6 zone literals are not allowed", name)}
+	}
+	if p := u.Port(); p != "" {
+		portNum, err := strconv.Atoi(p)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", &ValidationError{Message: fmt.Sprintf("invalid %s: port must be between 1 and 65535", name)}
 		}
+	}
+	if loopbackOnly {
+		host := strings.ToLower(u.Hostname())
+		isLoopback := host == "localhost"
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+			isLoopback = true
+		}
+		if !isLoopback {
+			return "", &ValidationError{Message: fmt.Sprintf("%s only allows loopback hosts (localhost, 127.0.0.1, ::1)", name)}
+		}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// WithPortusBaseURL overrides the Portus API base URL (validated strictly; rejects credentials/query/fragment).
+func WithPortusBaseURL(raw string) Option {
+	return func(c *Client) {
+		u, err := ValidateBaseURL("PORTUS_BASE_URL", raw, false)
+		if err != nil {
+			if c.configErr == nil {
+				c.configErr = err
+			}
+			return
+		}
+		c.portusBaseURL = u
 	}
 }
 
-// WithSimoBaseURL overrides the SIMO API base URL.
-func WithSimoBaseURL(u string) Option {
+// WithSimoBaseURL overrides the SIMO API base URL (validated strictly; rejects credentials/query/fragment).
+func WithSimoBaseURL(raw string) Option {
 	return func(c *Client) {
-		if trimmed := strings.TrimRight(strings.TrimSpace(u), "/"); trimmed != "" {
-			c.simoBaseURL = trimmed
+		u, err := ValidateBaseURL("PORTUS_SIMO_BASE_URL", raw, false)
+		if err != nil {
+			if c.configErr == nil {
+				c.configErr = err
+			}
+			return
 		}
+		c.simoBaseURL = u
 	}
 }
 
@@ -102,6 +167,15 @@ func WithUserAgent(ua string) Option {
 	}
 }
 
+// WithNow supplies a deterministic clock for forecast filtering (defaults to time.Now).
+func WithNow(fn func() time.Time) Option {
+	return func(c *Client) {
+		if fn != nil {
+			c.nowFunc = fn
+		}
+	}
+}
+
 // NewClient constructs a hardened Portus/SIMO API client.
 func NewClient(opts ...Option) *Client {
 	c := &Client{
@@ -110,6 +184,7 @@ func NewClient(opts ...Option) *Client {
 		retryDelay:    defaultRetryDelay,
 		cacheTTL:      defaultCacheTTL,
 		userAgent:     defaultUserAgent,
+		nowFunc:       time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -130,54 +205,88 @@ func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
 		return nil
 	}
 	if len(via) >= maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+		return fmt.Errorf("%w: stopped after %d redirects", errRedirectPolicy, maxRedirects)
 	}
 	orig := via[0].URL
 	next := req.URL
-	if orig.Scheme == "https" && next.Scheme != "https" {
-		return fmt.Errorf("blocked HTTPS downgrade redirect from %s to %s", orig.Host, next.String())
+	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
+		return fmt.Errorf("%w: blocked HTTPS downgrade redirect from %s", errRedirectPolicy, orig.Host)
 	}
 	if !strings.EqualFold(orig.Scheme, next.Scheme) || !sameOriginHostPort(orig, next) {
-		return fmt.Errorf("blocked cross-origin redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, next.Scheme, next.Host)
+		return fmt.Errorf("%w: blocked cross-origin redirect from %s://%s to %s://%s", errRedirectPolicy, orig.Scheme, orig.Host, next.Scheme, next.Host)
+	}
+	// Reject method-changing redirects (e.g. 302/303 turning POST /lastData into bodyless GET, L13).
+	if via[0].Method == http.MethodPost && req.Method != http.MethodPost {
+		return fmt.Errorf("%w: blocked method-changing redirect on POST (%s -> %s)", errRedirectPolicy, via[0].Method, req.Method)
 	}
 	return nil
 }
 
 func sameOriginHostPort(a, b *url.URL) bool {
-	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+	if !sameCanonicalHost(a.Hostname(), b.Hostname()) {
 		return false
 	}
-	return effectivePort(a) == effectivePort(b)
+	pa, okA := effectivePortNum(a)
+	pb, okB := effectivePortNum(b)
+	return okA && okB && pa == pb
 }
 
-func effectivePort(u *url.URL) string {
+func sameCanonicalHost(ha, hb string) bool {
+	if strings.Contains(ha, "%") || strings.Contains(hb, "%") {
+		return ha == hb
+	}
+	addrA, errA := netip.ParseAddr(ha)
+	addrB, errB := netip.ParseAddr(hb)
+	if errA == nil && errB == nil {
+		return addrA.Unmap() == addrB.Unmap()
+	}
+	return strings.EqualFold(ha, hb)
+}
+
+func effectivePortNum(u *url.URL) (int, bool) {
 	if p := u.Port(); p != "" {
-		return p
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return 0, false
+		}
+		return n, true
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
-		return "443"
+		return 443, true
 	case "http":
-		return "80"
+		return 80, true
 	default:
-		return ""
+		return 0, false
 	}
 }
 
 // Places returns the full catalog of Spanish coastal ports, towns, and beaches from Portus.
 func (c *Client) Places(ctx context.Context) ([]Place, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("request canceled: %v", err), Err: err}
+	}
+
+	var fetchGen uint64
 	if c.cacheTTL > 0 {
 		c.mu.Lock()
-		if len(c.cachedPlaces) > 0 && time.Now().Before(c.placesExpires) {
+		if len(c.cachedPlaces) > 0 && c.nowFunc().Before(c.placesExpires) {
 			cp := make([]Place, len(c.cachedPlaces))
-			copy(cp, c.cachedPlaces)
+			for i, p := range c.cachedPlaces {
+				cp[i] = clonePlace(p)
+			}
 			c.mu.Unlock()
 			return cp, nil
 		}
+		c.placesGen++
+		fetchGen = c.placesGen
 		c.mu.Unlock()
 	}
 
-	body, err := c.doRequest(ctx, http.MethodGet, c.portusBaseURL+"/ubicaciones/", nil, false)
+	body, err := c.doRequest(ctx, http.MethodGet, c.portusBaseURL+"/ubicaciones/", "GET /ubicaciones/", nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -197,9 +306,15 @@ func (c *Client) Places(ctx context.Context) ([]Place, error) {
 
 	if c.cacheTTL > 0 {
 		c.mu.Lock()
-		c.cachedPlaces = make([]Place, len(places))
-		copy(c.cachedPlaces, places)
-		c.placesExpires = time.Now().Add(c.cacheTTL)
+		// Guard against an older slow fetch overwriting a newer cache install (L2).
+		if fetchGen >= c.placesGen {
+			stored := make([]Place, len(places))
+			for i, p := range places {
+				stored[i] = clonePlace(p)
+			}
+			c.cachedPlaces = stored
+			c.placesExpires = c.nowFunc().Add(c.cacheTTL)
+		}
 		c.mu.Unlock()
 	}
 	return places, nil
@@ -207,11 +322,14 @@ func (c *Client) Places(ctx context.Context) ([]Place, error) {
 
 // SearchPlaces filters and ranks the coastal places catalog by optional query, placeType, and limit.
 func (c *Client) SearchPlaces(ctx context.Context, query string, placeType string, limit int) ([]Place, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	if limit < 0 {
 		return nil, &ValidationError{Message: "limit must be >= 0"}
 	}
 	var pt PlaceType
-	if trimmed := strings.TrimSpace(placeType); trimmed != "" && !strings.EqualFold(trimmed, "all") {
+	if trimmed := strings.TrimSpace(placeType); trimmed != "" {
 		var err error
 		pt, err = NormalizePlaceType(trimmed)
 		if err != nil {
@@ -228,12 +346,15 @@ func (c *Client) SearchPlaces(ctx context.Context, query string, placeType strin
 // ResolvePlace resolves a user-supplied place ID or name (optionally constrained by placeType)
 // to a single Place, returning *NotFoundError or *AmbiguousPlaceError when unresolved.
 func (c *Client) ResolvePlace(ctx context.Context, query string, placeType string) (Place, error) {
+	if c.configErr != nil {
+		return Place{}, c.configErr
+	}
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return Place{}, &ValidationError{Message: "place query or numeric ID is required"}
 	}
 	var pt PlaceType
-	if trimmed := strings.TrimSpace(placeType); trimmed != "" && !strings.EqualFold(trimmed, "all") {
+	if trimmed := strings.TrimSpace(placeType); trimmed != "" {
 		var err error
 		pt, err = NormalizePlaceType(trimmed)
 		if err != nil {
@@ -253,7 +374,7 @@ func (c *Client) ResolvePlace(ctx context.Context, query string, placeType strin
 				if pt != "" && p.Type != pt {
 					return Place{}, &NotFoundError{Message: fmt.Sprintf("place id %d (%s) is a %s, not %s", p.ID, p.Name, p.Type, pt)}
 				}
-				return p, nil
+				return clonePlace(p), nil
 			}
 		}
 		return Place{}, &NotFoundError{Message: fmt.Sprintf("place id %d not found in Portus catalog", id)}
@@ -279,22 +400,31 @@ func (c *Client) ResolvePlace(ctx context.Context, query string, placeType strin
 		return exact[0], nil
 	}
 	if len(exact) > 1 {
-		return Place{}, &AmbiguousPlaceError{Query: q, Candidates: exact}
+		return Place{}, &AmbiguousPlaceError{Query: q, TotalMatches: len(exact), Candidates: exact}
 	}
 
+	total := len(matches)
 	if len(matches) > 10 {
 		matches = matches[:10]
 	}
-	return Place{}, &AmbiguousPlaceError{Query: q, Candidates: matches}
+	return Place{}, &AmbiguousPlaceError{Query: q, TotalMatches: total, Candidates: matches}
 }
 
 // SeaState fetches current sea-state conditions (waves, wind, temperatures, level, alerts) from SIMO.
 func (c *Client) SeaState(ctx context.Context, place Place) (*SeaState, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	if place.ID <= 0 {
 		return nil, &ValidationError{Message: "place ID must be a positive integer"}
 	}
-	endpoint := fmt.Sprintf("%s/seastate/%s/%d/extended", c.simoBaseURL, place.SimoPathSegment(), place.ID)
-	body, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, true)
+	seg, err := place.SimoPathSegment()
+	if err != nil {
+		return nil, err
+	}
+	route := fmt.Sprintf("GET /seastate/%s/%d/extended", seg, place.ID)
+	endpoint := fmt.Sprintf("%s/seastate/%s/%d/extended", c.simoBaseURL, seg, place.ID)
+	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -308,16 +438,24 @@ func (c *Client) SeaState(ctx context.Context, place Place) (*SeaState, error) {
 	return normalizeSeaState(place, raw)
 }
 
-// DailyForecast fetches multi-day coastal forecast and tides from SIMO.
+// DailyForecast fetches multi-day coastal forecast and tides (UTC buckets) from SIMO.
 func (c *Client) DailyForecast(ctx context.Context, place Place, days int) (*DailyForecast, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	if place.ID <= 0 {
 		return nil, &ValidationError{Message: "place ID must be a positive integer"}
 	}
 	if days <= 0 || days > 10 {
 		return nil, &ValidationError{Message: "days must be between 1 and 10"}
 	}
-	endpoint := fmt.Sprintf("%s/seastate/%s/%d/daily_extended", c.simoBaseURL, place.SimoPathSegment(), place.ID)
-	body, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, true)
+	seg, err := place.SimoPathSegment()
+	if err != nil {
+		return nil, err
+	}
+	route := fmt.Sprintf("GET /seastate/%s/%d/daily_extended", seg, place.ID)
+	endpoint := fmt.Sprintf("%s/seastate/%s/%d/daily_extended", c.simoBaseURL, seg, place.ID)
+	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -334,14 +472,25 @@ func (c *Client) DailyForecast(ctx context.Context, place Place, days int) (*Dai
 		return nil, err
 	}
 	return &DailyForecast{
-		Place:  place,
-		Days:   normalizedDays,
-		Source: portusSource,
+		Place:         clonePlace(place),
+		Timezone:      "UTC",
+		TideReference: SeaLevelRefSIMOUnspecified,
+		Days:          normalizedDays,
+		Source:        sourceSIMO,
 	}, nil
 }
 
-// HourlyWaves fetches up to 72h of hourly wave & wind analysis/forecast for a place's nearest Portus grid point.
+// HourlyWaves fetches forward hourly wave & wind forecast points (UTC) for a place's nearest grid point.
+// Past hours and the initial analysis point are excluded by default; use HourlyWavesWithOptions to include them.
 func (c *Client) HourlyWaves(ctx context.Context, place Place, hours int) (*HourlyWaves, error) {
+	return c.HourlyWavesWithOptions(ctx, place, hours, false)
+}
+
+// HourlyWavesWithOptions fetches hourly wave & wind entries for a place's nearest grid point.
+func (c *Client) HourlyWavesWithOptions(ctx context.Context, place Place, hours int, includePast bool) (*HourlyWaves, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	if place.ID <= 0 {
 		return nil, &ValidationError{Message: "place ID must be a positive integer"}
 	}
@@ -349,8 +498,9 @@ func (c *Client) HourlyWaves(ctx context.Context, place Place, hours int) (*Hour
 		return nil, &ValidationError{Message: "hours must be between 1 and 168"}
 	}
 
+	nearestRoute := fmt.Sprintf("GET /puntosMalla/nearest/Wana/%d", place.ID)
 	nearestURL := fmt.Sprintf("%s/puntosMalla/nearest/Wana/%d", c.portusBaseURL, place.ID)
-	ptBody, err := c.doRequest(ctx, http.MethodGet, nearestURL, nil, true)
+	ptBody, err := c.doRequest(ctx, http.MethodGet, nearestURL, nearestRoute, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -366,8 +516,9 @@ func (c *Client) HourlyWaves(ctx context.Context, place Place, hours int) (*Hour
 	if !isSafePathSlug(model) {
 		model = "portus"
 	}
+	predRoute := fmt.Sprintf("GET /predData/%s/WAVE/%d", model, pt.ID)
 	predURL := fmt.Sprintf("%s/predData/%s/WAVE/%d?locale=es", c.portusBaseURL, url.PathEscape(model), pt.ID)
-	predBody, err := c.doRequest(ctx, http.MethodGet, predURL, nil, true)
+	predBody, err := c.doRequest(ctx, http.MethodGet, predURL, predRoute, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +529,7 @@ func (c *Client) HourlyWaves(ctx context.Context, place Place, hours int) (*Hour
 	if len(rawEntries) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("no hourly wave data available for grid point %d", pt.ID)}
 	}
-	return normalizeHourlyWaves(place, pt, rawEntries, hours), nil
+	return normalizeHourlyWaves(place, pt, model, rawEntries, hours, includePast, c.nowFunc())
 }
 
 func isSafePathSlug(s string) bool {
@@ -394,16 +545,23 @@ func isSafePathSlug(s string) bool {
 	return true
 }
 
-// Stations lists oceanographic stations measuring the specified variable (WAVE, WIND, SEA_LEVEL, WATER_TEMP, CURRENTS, SALINITY).
+// Stations lists oceanographic stations measuring the specified variable from the historical catalog.
 func (c *Client) Stations(ctx context.Context, variable string, activeOnly bool) ([]Station, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	v, err := NormalizeVariable(variable)
 	if err != nil {
 		return nil, err
 	}
+	route := fmt.Sprintf("GET /estaciones/hist/%s", v)
 	endpoint := fmt.Sprintf("%s/estaciones/hist/%s?locale=es", c.portusBaseURL, url.PathEscape(v))
-	body, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, false)
+	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil, false)
 	if err != nil {
 		return nil, err
+	}
+	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed stations catalog for %s: null payload", v)}
 	}
 	var raw []rawStation
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -411,8 +569,8 @@ func (c *Client) Stations(ctx context.Context, variable string, activeOnly bool)
 	}
 	stations := make([]Station, 0, len(raw))
 	for _, rs := range raw {
-		if rs.ID <= 0 {
-			continue
+		if rs.ID <= 0 || strings.TrimSpace(rs.Nombre) == "" {
+			return nil, &UpstreamError{Message: fmt.Sprintf("malformed stations catalog for %s: entry missing id or nombre", v)}
 		}
 		st := normalizeStation(v, rs)
 		if activeOnly && !st.Active {
@@ -426,6 +584,9 @@ func (c *Client) Stations(ctx context.Context, variable string, activeOnly bool)
 
 // StationObservation fetches the latest scaled sensor readings for an oceanographic station ID.
 func (c *Client) StationObservation(ctx context.Context, stationID int, variables []string) (*StationObservation, error) {
+	if c.configErr != nil {
+		return nil, c.configErr
+	}
 	if stationID <= 0 {
 		return nil, &ValidationError{Message: "station ID must be a positive integer"}
 	}
@@ -450,25 +611,27 @@ func (c *Client) StationObservation(ctx context.Context, stationID int, variable
 	if err != nil {
 		return nil, &ValidationError{Message: fmt.Sprintf("failed to encode variables: %v", err)}
 	}
+	route := fmt.Sprintf("POST /lastData/station/%d", stationID)
 	endpoint := fmt.Sprintf("%s/lastData/station/%d?locale=es", c.portusBaseURL, stationID)
-	body, err := c.doRequest(ctx, http.MethodPost, endpoint, payload, true)
+	body, err := c.doRequest(ctx, http.MethodPost, endpoint, route, payload, true)
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, &NotFoundError{Message: fmt.Sprintf("no observation data for station %d", stationID)}
 	}
 	var raw RawStationObservation
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid station observation JSON: %v", err), Err: err}
 	}
 	if strings.TrimSpace(raw.Fecha) == "" && len(raw.Datos) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("no observation data found for station %d", stationID)}
 	}
-	return NormalizeStationObservation(stationID, raw), nil
+	return NormalizeStationObservation(stationID, raw)
 }
 
-func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody []byte, map404ToNotFound bool) ([]byte, error) {
+func (c *Client) doRequest(ctx context.Context, method, rawURL, routeLabel string, reqBody []byte, map404ToNotFound bool) ([]byte, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
@@ -479,7 +642,7 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody [
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return nil, &UpstreamError{Message: fmt.Sprintf("request canceled: %v", ctx.Err()), Err: ctx.Err()}
+			return nil, &UpstreamError{Message: fmt.Sprintf("request canceled (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
 		}
 
 		var bodyReader io.Reader
@@ -488,7 +651,7 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody [
 		}
 		req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 		if err != nil {
-			return nil, &UpstreamError{Message: fmt.Sprintf("invalid request URL: %v", err), Err: err}
+			return nil, &UpstreamError{Message: fmt.Sprintf("failed to build request (%s)", routeLabel)}
 		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", c.userAgent)
@@ -499,14 +662,17 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody [
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled: %v", ctx.Err()), Err: ctx.Err()}
+				return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
 			}
-			// Do not retry blocked redirect errors.
-			if strings.Contains(err.Error(), "blocked cross-origin redirect") || strings.Contains(err.Error(), "blocked HTTPS downgrade redirect") {
-				return nil, &UpstreamError{Message: err.Error(), Err: err}
+			// Never retry terminal redirect policy violations (M6, L13).
+			if errors.Is(err, errRedirectPolicy) {
+				return nil, &UpstreamError{Message: sanitizeURLError(routeLabel, err), Err: errRedirectPolicy}
 			}
-			lastErr = &UpstreamError{Message: fmt.Sprintf("network error calling %s: %v", rawURL, err), Err: err}
-			if attempt < maxAttempts && sleepContext(ctx, c.retryDelay) {
+			lastErr = &UpstreamError{Message: fmt.Sprintf("network error calling %s: %s", routeLabel, sanitizeURLError(routeLabel, err))}
+			if attempt < maxAttempts {
+				if !sleepContext(ctx, c.retryDelay) {
+					return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled during retry backoff (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
+				}
 				continue
 			}
 			return nil, lastErr
@@ -516,7 +682,7 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody [
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
 			_ = resp.Body.Close()
-			msg := fmt.Sprintf("upstream blocked or rate-limited request (HTTP %d)", resp.StatusCode)
+			msg := fmt.Sprintf("upstream blocked or rate-limited %s (HTTP %d)", routeLabel, resp.StatusCode)
 			if retryAfter != "" {
 				msg += fmt.Sprintf(" (Retry-After: %s)", retryAfter)
 			}
@@ -528,42 +694,73 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody [
 			}
 		}
 
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = &UpstreamError{Message: fmt.Sprintf("failed reading response body: %v", readErr), StatusCode: resp.StatusCode, Err: readErr}
-			if attempt < maxAttempts && sleepContext(ctx, c.retryDelay) {
-				continue
-			}
-			return nil, lastErr
-		}
-		if int64(len(data)) > maxResponseBytes {
-			return nil, &UpstreamError{Message: fmt.Sprintf("upstream response exceeded %d-byte safety limit", maxResponseBytes), StatusCode: resp.StatusCode}
-		}
-
+		// Classify terminal 404 and non-5xx client errors at status BEFORE body read/retries (M6).
 		if resp.StatusCode == http.StatusNotFound {
+			_ = resp.Body.Close()
 			if map404ToNotFound {
-				return nil, &NotFoundError{Message: fmt.Sprintf("resource not found at %s", rawURL)}
+				return nil, &NotFoundError{Message: fmt.Sprintf("resource not found (%s)", routeLabel)}
 			}
-			return nil, &UpstreamError{Message: fmt.Sprintf("unexpected HTTP 404 from %s", rawURL), StatusCode: resp.StatusCode}
+			return nil, &UpstreamError{Message: fmt.Sprintf("unexpected HTTP 404 (%s)", routeLabel), StatusCode: resp.StatusCode}
+		}
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			_ = resp.Body.Close()
+			return nil, &UpstreamError{
+				Message:    fmt.Sprintf("unexpected HTTP status %d (%s)", resp.StatusCode, routeLabel),
+				StatusCode: resp.StatusCode,
+			}
 		}
 
 		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
-			lastErr = &UpstreamError{
-				Message:    fmt.Sprintf("upstream server error (HTTP %d)", resp.StatusCode),
-				StatusCode: resp.StatusCode,
+			retryAfterHeader := strings.TrimSpace(resp.Header.Get("Retry-After"))
+			_ = resp.Body.Close()
+			msg := fmt.Sprintf("upstream server error on %s (HTTP %d)", routeLabel, resp.StatusCode)
+			if retryAfterHeader != "" {
+				msg += fmt.Sprintf(" (Retry-After: %s)", retryAfterHeader)
 			}
-			if attempt < maxAttempts && sleepContext(ctx, c.retryDelay) {
+			lastErr = &UpstreamError{
+				Message:    msg,
+				StatusCode: resp.StatusCode,
+				RetryAfter: retryAfterHeader,
+			}
+			if attempt < maxAttempts {
+				delay := c.retryDelay
+				if resp.StatusCode == http.StatusServiceUnavailable && retryAfterHeader != "" {
+					raDelay, ok := parseRetryAfter(retryAfterHeader, c.nowFunc())
+					if !ok || raDelay > maxRetryAfterSleep || !fitsInDeadline(ctx, raDelay) {
+						return nil, lastErr
+					}
+					delay = raDelay
+				}
+				if !sleepContext(ctx, delay) {
+					return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled during retry backoff (%s): %v", routeLabel, ctx.Err()), StatusCode: resp.StatusCode, RetryAfter: retryAfterHeader, Err: ctx.Err()}
+				}
 				continue
 			}
 			return nil, lastErr
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
 			return nil, &UpstreamError{
-				Message:    fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode),
+				Message:    fmt.Sprintf("unexpected HTTP status %d (%s)", resp.StatusCode, routeLabel),
 				StatusCode: resp.StatusCode,
 			}
+		}
+
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = &UpstreamError{Message: fmt.Sprintf("failed reading response body (%s): %v", routeLabel, readErr), StatusCode: resp.StatusCode, Err: readErr}
+			if attempt < maxAttempts {
+				if !sleepContext(ctx, c.retryDelay) {
+					return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled during retry backoff (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		if int64(len(data)) > maxResponseBytes {
+			return nil, &UpstreamError{Message: fmt.Sprintf("upstream response exceeded %d-byte safety limit (%s)", maxResponseBytes, routeLabel), StatusCode: resp.StatusCode}
 		}
 
 		return data, nil
@@ -573,6 +770,38 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL string, reqBody [
 		lastErr = errors.New("request failed without details")
 	}
 	return nil, lastErr
+}
+
+// sanitizeURLError strips any raw URL/userinfo from *url.Error so mirror credentials
+// can never leak into CLI stderr or MCP tool error payloads (H4).
+func sanitizeURLError(routeLabel string, err error) string {
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		return uerr.Err.Error()
+	}
+	return err.Error()
+}
+
+func parseRetryAfter(val string, now time.Time) (time.Duration, bool) {
+	if secs, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && secs >= 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(strings.TrimSpace(val)); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func fitsInDeadline(ctx context.Context, d time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) > d
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

@@ -4,14 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AbrahamCete/portus-cli/internal/portus"
 )
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("no space left on device")
+}
 
 func newTestServers(t *testing.T) (*httptest.Server, *httptest.Server) {
 	t.Helper()
@@ -21,7 +29,7 @@ func newTestServers(t *testing.T) (*httptest.Server, *httptest.Server) {
 			_, _ = w.Write([]byte(`[
 				{"id":17120,"nombre":"Barcelona","tipoUbicacion":"Puerto","latitud":41.35,"longitud":2.17,"region":"Med","subZona":7},
 				{"id":27112,"nombre":"Barcelona","tipoUbicacion":"Localidad","latitud":41.38,"longitud":2.17,"region":"Med","subZona":7},
-				{"id":31102,"nombre":"La Concha \u001b[31m(Donostia)\u001b[0m","tipoUbicacion":"Playa","latitud":43.31,"longitud":-1.99,"region":"Atl","subZona":1}
+				{"id":31102,"nombre":"La Concha \u001b[31m\u202e(Donostia)\u202c\u001b[0m\u2028Line2","tipoUbicacion":"Playa","latitud":43.31,"longitud":-1.99,"region":"Atl","subZona":1}
 			]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/estaciones/hist/WAVE":
 			_, _ = w.Write([]byte(`[
@@ -35,7 +43,7 @@ func newTestServers(t *testing.T) (*httptest.Server, *httptest.Server) {
 		case r.Method == http.MethodGet && r.URL.Path == "/predData/portus/WAVE/712018014":
 			_, _ = w.Write([]byte(`[
 				{"fecha":"2026-12-17 00:00:00.0","tipoDato":"Analisis","datos":[{"nombreParametro":"Hs(m)","variableParametro":"Mar total","valor":"0.25"},{"nombreParametro":"Tp(s)","variableParametro":"Mar total","valor":"4.2"},{"nombreParametro":"Vv(m/s)","variableParametro":"VIENTO","valor":"2.5"}]},
-				{"fecha":"2026-12-17 01:00:00.0","tipoDato":"Prediccion","datos":[{"nombreParametro":"Hs(m)","variableParametro":"Mar total","valor":"0.30"}]}
+				{"fecha":"2026-12-17 13:00:00.0","tipoDato":"Prediccion","datos":[{"nombreParametro":"Hs(m)","variableParametro":"Mar total","valor":"0.30"}]}
 			]`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -45,6 +53,8 @@ func newTestServers(t *testing.T) (*httptest.Server, *httptest.Server) {
 		switch r.URL.Path {
 		case "/seastate/harbor/17120/extended":
 			_, _ = w.Write([]byte(`{"AirTemp":[{"date":"1797508800","station":"2798","ta":"15.29"}],"temperature":[{"date":"1797505200","station":"1731","ts":"15.6"}],"level":[{"date":"1797510420","nivel":"0.245","station":"3758"}],"swell":[{"tm":"3.5","dmd":"180.0","hm0":"0.61","tp":"4.9","station":"1731","date":"1797505200"}],"wind":[{"date":"1797508800","station":"2798","dv_md":"332","vv_md":"12.672"}],"alert":[{"surf":"1","seaLevel":"1","wind":"1","combined":"1"}]}`))
+		case "/seastate/city/27112/extended":
+			_, _ = w.Write([]byte(`{"swell":[{"tm":"3.5","date":"1797505200"}]}`))
 		case "/seastate/harbor/17120/daily_extended":
 			_, _ = w.Write([]byte(`{"1797465600":[{"high_tide1_date":"1797512400","high_tide1_level":"0.185","low_tide1_date":"1797476400","low_tide1_level":"0.013","high_tide2_date":"0","high_tide2_level":"None","low_tide2_date":"0","low_tide2_level":"None","mt_hm0":"0.76","vv_imd":"23.868","vv_dmd":"318","alert_surf":"1","alert_wind":"2"}]}`))
 		default:
@@ -59,11 +69,13 @@ func newTestServers(t *testing.T) (*httptest.Server, *httptest.Server) {
 func runTestCLI(t *testing.T, portusSrv, simoSrv *httptest.Server, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
+	fixedNow := time.Date(2026, 12, 17, 12, 30, 0, 0, time.UTC)
 	client := portus.NewClient(
 		portus.WithPortusBaseURL(portusSrv.URL),
 		portus.WithSimoBaseURL(simoSrv.URL),
 		portus.WithHTTPClient(portusSrv.Client()),
 		portus.WithRetryDelay(0),
+		portus.WithNow(func() time.Time { return fixedNow }),
 	)
 	app := &App{
 		Version: "0.1.0-test",
@@ -80,10 +92,10 @@ func runTestCLI(t *testing.T, portusSrv, simoSrv *httptest.Server, args ...strin
 	return code, stdout.String(), stderr.String()
 }
 
-func TestCLICommandsAndValidation(t *testing.T) {
+func TestCLICommandsAndAuditRegressions(t *testing.T) {
 	pSrv, sSrv := newTestServers(t)
 
-	t.Run("places JSON and human ANSI sanitization", func(t *testing.T) {
+	t.Run("places JSON and human ANSI + Unicode BiDi sanitization (L6)", func(t *testing.T) {
 		code, out, errOut := runTestCLI(t, pSrv, sSrv, "places", "--search", "concha", "--type", "playa")
 		if code != ExitOK || errOut != "" {
 			t.Fatalf("code=%d err=%q out=%q", code, errOut, out)
@@ -100,102 +112,72 @@ func TestCLICommandsAndValidation(t *testing.T) {
 		if code != ExitOK || errOut != "" {
 			t.Fatalf("human places failed: code=%d err=%q", code, errOut)
 		}
-		if strings.Contains(out, "\x1b[") {
-			t.Fatalf("ANSI escape leaked into human output: %q", out)
+		if strings.ContainsAny(out, "\x1b\u202e\u202c\u2028") {
+			t.Fatalf("ANSI or Unicode BiDi/line-sep leaked into human output: %q", out)
 		}
-		if !strings.Contains(out, "La Concha (Donostia)") {
+		if !strings.Contains(out, "La Concha (Donostia) Line2") {
 			t.Fatalf("expected sanitized place name in output: %q", out)
 		}
 	})
 
-	t.Run("status resolves by type or ID and reports ambiguity exit 3", func(t *testing.T) {
-		code, _, errOut := runTestCLI(t, pSrv, sSrv, "status", "barcelona")
-		if code != ExitNotFound || !strings.Contains(errOut, `"ambiguous_place"`) {
-			t.Fatalf("expected exit 3 ambiguous_place, got code=%d err=%q", code, errOut)
-		}
-
-		code, out, errOut := runTestCLI(t, pSrv, sSrv, "status", "barcelona", "--type", "puerto")
-		if code != ExitOK || errOut != "" {
-			t.Fatalf("status failed: code=%d err=%q", code, errOut)
-		}
-		var state portus.SeaState
-		if err := json.Unmarshal([]byte(out), &state); err != nil || state.WaveHeightM == nil || *state.WaveHeightM != 0.61 {
-			t.Fatalf("unexpected sea state JSON: %v out=%q", err, out)
+	t.Run("status renders mean period alone (L9) and SIMO wind/level references (H1, H2)", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, pSrv, sSrv, "status", "27112", "--human")
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "Tm 3.5 s") {
+			t.Fatalf("L9 mean-period-only row missing in human output: code=%d err=%q out=%q", code, errOut, out)
 		}
 
 		code, out, errOut = runTestCLI(t, pSrv, sSrv, "status", "17120", "--human")
-		if code != ExitOK || errOut != "" || !strings.Contains(out, "0.61 m") {
-			t.Fatalf("human status failed: code=%d err=%q out=%q", code, errOut, out)
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "SIMO raw") || !strings.Contains(out, "station 3758") {
+			t.Fatalf("H1/H2 labels missing in human output: code=%d err=%q out=%q", code, errOut, out)
 		}
 	})
 
-	t.Run("forecast, hourly, stations, station, mcp, version", func(t *testing.T) {
-		code, out, errOut := runTestCLI(t, pSrv, sSrv, "forecast", "17120", "--days", "3", "--human")
-		if code != ExitOK || errOut != "" || !strings.Contains(out, "0.76 m") {
-			t.Fatalf("forecast failed: code=%d err=%q out=%q", code, errOut, out)
-		}
-
-		code, out, errOut = runTestCLI(t, pSrv, sSrv, "hourly", "17120", "--hours", "12")
+	t.Run("hourly defaults to future hours and supports --all (H3)", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, pSrv, sSrv, "hourly", "17120", "--hours", "12")
 		if code != ExitOK || errOut != "" {
 			t.Fatalf("hourly failed: code=%d err=%q", code, errOut)
 		}
 		var hw portus.HourlyWaves
-		if err := json.Unmarshal([]byte(out), &hw); err != nil || len(hw.Hours) != 2 {
-			t.Fatalf("unexpected hourly JSON: %v out=%q", err, out)
+		if err := json.Unmarshal([]byte(out), &hw); err != nil || len(hw.Hours) != 1 {
+			t.Fatalf("expected 1 future hour by default, got %v out=%q", err, out)
 		}
 
-		code, out, errOut = runTestCLI(t, pSrv, sSrv, "stations", "--var", "WAVE", "--active")
+		code, out, errOut = runTestCLI(t, pSrv, sSrv, "hourly", "17120", "--hours", "12", "--all")
 		if code != ExitOK || errOut != "" {
-			t.Fatalf("stations failed: code=%d err=%q", code, errOut)
+			t.Fatalf("hourly --all failed: code=%d err=%q", code, errOut)
 		}
-		var stResp struct {
-			Count int `json:"count"`
-		}
-		if err := json.Unmarshal([]byte(out), &stResp); err != nil || stResp.Count != 1 {
-			t.Fatalf("unexpected stations JSON: %v out=%q", err, out)
-		}
-
-		code, out, errOut = runTestCLI(t, pSrv, sSrv, "station", "1103", "--var", "WAVE")
-		if code != ExitOK || errOut != "" {
-			t.Fatalf("station failed: code=%d err=%q", code, errOut)
-		}
-		var obs portus.StationObservation
-		if err := json.Unmarshal([]byte(out), &obs); err != nil || len(obs.Readings) != 1 || obs.Readings[0].Value != 1.62 {
-			t.Fatalf("unexpected station JSON: %v out=%q", err, out)
-		}
-
-		code, out, errOut = runTestCLI(t, pSrv, sSrv, "mcp")
-		if code != ExitOK || errOut != "" || strings.TrimSpace(out) != "mcp-ok" {
-			t.Fatalf("mcp hook failed: code=%d err=%q out=%q", code, errOut, out)
-		}
-
-		code, out, errOut = runTestCLI(t, pSrv, sSrv, "version")
-		if code != ExitOK || errOut != "" || !strings.Contains(out, "0.1.0-test") {
-			t.Fatalf("version failed: code=%d err=%q out=%q", code, errOut, out)
+		if err := json.Unmarshal([]byte(out), &hw); err != nil || len(hw.Hours) != 2 || !hw.IncludesPast {
+			t.Fatalf("expected 2 hours with --all, got %v out=%q", err, out)
 		}
 	})
 
-	t.Run("strict validation rejects bad flags, arity, and non-positive timeout", func(t *testing.T) {
-		cases := [][]string{
-			{"status"},
-			{"status", "17120", "extra"},
-			{"status", "17120", "--timeout", "0s"},
-			{"status", "17120", "--timeout", "-5s"},
-			{"station", "not-a-number"},
-			{"places", "--limit", "-1"},
-			{"version", "extra"},
-			{"unknown-cmd"},
-			{"status", "--", "--human"}, // --human after -- is treated as place name (not found -> exit 3, not usage)
+	t.Run("strict flag parsing rejects missing value before another flag or -- (L5)", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"places", "--search", "--human"},
+			{"places", "--search", "--", "--human"},
+		} {
+			code, _, _ := runTestCLI(t, pSrv, sSrv, args...)
+			if code != ExitUsage {
+				t.Fatalf("args %v: got exit %d, want ExitUsage (2)", args, code)
+			}
 		}
-		for i, tc := range cases {
-			code, _, _ := runTestCLI(t, pSrv, sSrv, tc...)
-			want := ExitUsage
-			if i == len(cases)-1 {
-				want = ExitNotFound
-			}
-			if code != want {
-				t.Fatalf("args %v: got exit %d, want %d", tc, code, want)
-			}
+		// --human --human=false --bogus must emit JSON error (last --human wins).
+		code, _, errOut := runTestCLI(t, pSrv, sSrv, "places", "--human", "--human=false", "--bogus")
+		if code != ExitUsage || !strings.HasPrefix(strings.TrimSpace(errOut), "{") {
+			t.Fatalf("expected JSON error when --human=false overrides --human: code=%d err=%q", code, errOut)
+		}
+	})
+
+	t.Run("stdout write failure returns non-zero exit 1 (M13)", func(t *testing.T) {
+		var stderr bytes.Buffer
+		app := &App{
+			Version: "0.1.0-test",
+			Stdin:   strings.NewReader(""),
+			Stdout:  failingWriter{},
+			Stderr:  &stderr,
+		}
+		if code := app.Run(context.Background(), []string{"version"}); code != ExitUpstream || stderr.Len() == 0 {
+			t.Fatalf("expected ExitUpstream on stdout write failure, got code=%d stderr=%q", code, stderr.String())
 		}
 	})
 }

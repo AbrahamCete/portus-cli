@@ -16,12 +16,13 @@ const defaultCLITimeout = 15 * time.Second
 
 // App wires dependencies for the portus CLI.
 type App struct {
-	Version string
-	Client  *portus.Client
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
-	RunMCP  func(ctx context.Context, client *portus.Client, in io.Reader, out io.Writer) error
+	Version   string
+	Client    *portus.Client
+	ConfigErr error
+	Stdin     io.Reader
+	Stdout    io.Writer
+	Stderr    io.Writer
+	RunMCP    func(ctx context.Context, client *portus.Client, in io.Reader, out io.Writer) error
 }
 
 // Run parses arguments, executes the selected command, and returns a stable exit code.
@@ -30,7 +31,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.Client = portus.NewClient()
 	}
 	if len(args) == 0 {
-		a.printUsage(a.Stdout)
+		if err := a.printUsage(a.Stdout); err != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
 
@@ -40,9 +43,11 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	switch cmd {
 	case "help", "-h", "--help":
 		if len(rest) > 1 {
-			return writeError(a.Stderr, hasHumanFlag(rest), &portus.ValidationError{Message: "help accepts at most one command name"})
+			return writeError(a.Stderr, effectiveHumanFlag(rest), &portus.ValidationError{Message: "help accepts at most one command name"})
 		}
-		a.printUsage(a.Stdout)
+		if err := a.printUsage(a.Stdout); err != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	case "version", "-v", "--version":
 		return a.runVersion(rest)
@@ -61,7 +66,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "mcp":
 		return a.runMCP(ctx, rest)
 	default:
-		return writeError(a.Stderr, hasHumanFlag(rest), &portus.ValidationError{
+		return writeError(a.Stderr, effectiveHumanFlag(rest), &portus.ValidationError{
 			Message: fmt.Sprintf("unknown command %q (run 'portus help' for usage)", cmd),
 		})
 	}
@@ -72,11 +77,13 @@ func (a *App) runVersion(args []string) int {
 	human := fs.Bool("human", false, "human-readable output")
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
 	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "version takes no positional arguments"})
@@ -86,10 +93,14 @@ func (a *App) runVersion(args []string) int {
 		ver = "dev"
 	}
 	if *human {
-		_, _ = fmt.Fprintf(a.Stdout, "portus %s\n", sanitizeText(ver))
+		if _, err := fmt.Fprintf(a.Stdout, "portus %s\n", sanitizeText(ver)); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, map[string]string{"name": "portus", "version": ver})
+	if err := writeJSON(a.Stdout, map[string]string{"name": "portus", "version": ver}); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
@@ -103,11 +114,16 @@ func (a *App) runPlaces(ctx context.Context, args []string) int {
 
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, *human, a.ConfigErr)
 	}
 	if *timeout <= 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "--timeout must be positive"})
@@ -130,13 +146,14 @@ func (a *App) runPlaces(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, *human, err)
 	}
 	if *human {
-		renderPlacesHuman(a.Stdout, places)
+		if err := renderPlacesHuman(a.Stdout, places); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, map[string]any{
-		"count":  len(places),
-		"places": places,
-	})
+	if err := writeJSON(a.Stdout, map[string]any{"count": len(places), "places": places}); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
@@ -148,11 +165,16 @@ func (a *App) runStatus(ctx context.Context, args []string) int {
 
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, *human, a.ConfigErr)
 	}
 	if *timeout <= 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "--timeout must be positive"})
@@ -173,10 +195,14 @@ func (a *App) runStatus(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, *human, err)
 	}
 	if *human {
-		renderSeaStateHuman(a.Stdout, state)
+		if err := renderSeaStateHuman(a.Stdout, state); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, state)
+	if err := writeJSON(a.Stdout, state); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
@@ -189,11 +215,16 @@ func (a *App) runForecast(ctx context.Context, args []string) int {
 
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, *human, a.ConfigErr)
 	}
 	if *timeout <= 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "--timeout must be positive"})
@@ -217,10 +248,14 @@ func (a *App) runForecast(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, *human, err)
 	}
 	if *human {
-		renderDailyForecastHuman(a.Stdout, forecast)
+		if err := renderDailyForecastHuman(a.Stdout, forecast); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, forecast)
+	if err := writeJSON(a.Stdout, forecast); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
@@ -228,16 +263,22 @@ func (a *App) runHourly(ctx context.Context, args []string) int {
 	fs := newFlagSet("hourly")
 	placeType := fs.String("type", "", "disambiguate place type: puerto, localidad, playa")
 	hours := fs.Int("hours", 24, "number of hourly points (1-168)")
+	includePast := fs.Bool("all", false, "include past run hours and analysis entry")
 	human := fs.Bool("human", false, "human-readable output")
 	timeout := fs.Duration("timeout", defaultCLITimeout, "request timeout")
 
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, *human, a.ConfigErr)
 	}
 	if *timeout <= 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "--timeout must be positive"})
@@ -256,22 +297,26 @@ func (a *App) runHourly(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, *human, err)
 	}
-	hourly, err := a.Client.HourlyWaves(reqCtx, place, *hours)
+	hourly, err := a.Client.HourlyWavesWithOptions(reqCtx, place, *hours, *includePast)
 	if err != nil {
 		return writeError(a.Stderr, *human, err)
 	}
 	if *human {
-		renderHourlyWavesHuman(a.Stdout, hourly)
+		if err := renderHourlyWavesHuman(a.Stdout, hourly); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, hourly)
+	if err := writeJSON(a.Stdout, hourly); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
 func (a *App) runStations(ctx context.Context, args []string) int {
 	fs := newFlagSet("stations")
 	variable := fs.String("var", "WAVE", "variable: WAVE, WIND, SEA_LEVEL, WATER_TEMP, CURRENTS, SALINITY")
-	active := fs.Bool("active", false, "only active and available stations")
+	active := fs.Bool("active", false, "only catalog entries with estado==0 and disponible==true")
 	search := fs.String("search", "", "filter stations by name or network")
 	limit := fs.Int("limit", 50, "maximum number of results (0 for all)")
 	human := fs.Bool("human", false, "human-readable output")
@@ -279,11 +324,16 @@ func (a *App) runStations(ctx context.Context, args []string) int {
 
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, *human, a.ConfigErr)
 	}
 	if *timeout <= 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "--timeout must be positive"})
@@ -317,14 +367,14 @@ func (a *App) runStations(ctx context.Context, args []string) int {
 
 	normVar, _ := portus.NormalizeVariable(*variable)
 	if *human {
-		renderStationsHuman(a.Stdout, normVar, stations)
+		if err := renderStationsHuman(a.Stdout, normVar, stations); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, map[string]any{
-		"variable": normVar,
-		"count":    len(stations),
-		"stations": stations,
-	})
+	if err := writeJSON(a.Stdout, map[string]any{"variable": normVar, "count": len(stations), "stations": stations}); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
@@ -336,11 +386,16 @@ func (a *App) runStation(ctx context.Context, args []string) int {
 
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
-		return writeError(a.Stderr, *human || hasHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+		return writeError(a.Stderr, effectiveHumanFlag(args), &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, *human, a.ConfigErr)
 	}
 	if *timeout <= 0 {
 		return writeError(a.Stderr, *human, &portus.ValidationError{Message: "--timeout must be positive"})
@@ -372,10 +427,14 @@ func (a *App) runStation(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, *human, err)
 	}
 	if *human {
-		renderStationObsHuman(a.Stdout, obs)
+		if err := renderStationObsHuman(a.Stdout, obs); err != nil {
+			return writeError(a.Stderr, true, fmt.Errorf("failed writing output: %w", err))
+		}
 		return ExitOK
 	}
-	_ = writeJSON(a.Stdout, obs)
+	if err := writeJSON(a.Stdout, obs); err != nil {
+		return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", err))
+	}
 	return ExitOK
 }
 
@@ -383,11 +442,16 @@ func (a *App) runMCP(ctx context.Context, args []string) int {
 	fs := newFlagSet("mcp")
 	pos, helpReq, err := parseFlexibleFlags(fs, args)
 	if helpReq {
-		a.printUsage(a.Stdout)
+		if werr := a.printUsage(a.Stdout); werr != nil {
+			return writeError(a.Stderr, false, fmt.Errorf("failed writing output: %w", werr))
+		}
 		return ExitOK
 	}
 	if err != nil {
 		return writeError(a.Stderr, false, &portus.ValidationError{Message: err.Error()})
+	}
+	if a.ConfigErr != nil {
+		return writeError(a.Stderr, false, a.ConfigErr)
 	}
 	if len(pos) > 0 {
 		return writeError(a.Stderr, false, &portus.ValidationError{Message: "mcp takes no positional arguments"})
@@ -408,7 +472,8 @@ func newFlagSet(name string) *flag.FlagSet {
 }
 
 // parseFlexibleFlags allows flags before or after positional arguments while
-// strictly treating every token after "--" as positional.
+// strictly treating every token after "--" as positional and refusing to let
+// missing string flag values silently swallow "--" or another flag (L5).
 func parseFlexibleFlags(fs *flag.FlagSet, args []string) ([]string, bool, error) {
 	var pos []string
 	i := 0
@@ -438,7 +503,11 @@ func parseFlexibleFlags(fs *flag.FlagSet, args []string) ([]string, bool, error)
 			if i+1 >= len(args) {
 				return nil, false, fmt.Errorf("flag needs an argument: %s", tok)
 			}
-			if err := fs.Parse([]string{tok, args[i+1]}); err != nil {
+			next := args[i+1]
+			if next == "--" || isFlagLikeNext(fs, next) {
+				return nil, false, fmt.Errorf("flag needs an argument: %s (use %s=<value> for flag-shaped text)", tok, tok)
+			}
+			if err := fs.Parse([]string{tok, next}); err != nil {
 				return nil, false, err
 			}
 			i += 2
@@ -448,6 +517,25 @@ func parseFlexibleFlags(fs *flag.FlagSet, args []string) ([]string, bool, error)
 		i++
 	}
 	return pos, false, nil
+}
+
+// isFlagLikeNext detects "--" flags or known flags so a missing value does not
+// swallow another flag, while keeping negative numbers like "-1" or "-5s" intact.
+func isFlagLikeNext(fs *flag.FlagSet, tok string) bool {
+	if tok == "-h" || tok == "--help" || strings.HasPrefix(tok, "--") {
+		return true
+	}
+	if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+		// Allow negative numeric/duration literals such as -1, -5s.
+		if tok[1] >= '0' && tok[1] <= '9' {
+			return false
+		}
+		name, _ := splitFlagName(tok)
+		if fs.Lookup(name) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func splitFlagName(tok string) (string, bool) {
@@ -466,26 +554,31 @@ func isBoolFlag(f *flag.Flag) bool {
 	return ok && bf.IsBoolFlag()
 }
 
-func hasHumanFlag(args []string) bool {
+// effectiveHumanFlag derives the final --human setting across duplicates (L5).
+func effectiveHumanFlag(args []string) bool {
+	human := false
 	for _, a := range args {
 		if a == "--" {
-			return false
+			break
 		}
-		if a == "--human" || a == "-human" || a == "--human=true" || a == "-human=true" {
-			return true
+		switch a {
+		case "--human", "-human", "--human=true", "-human=true", "--human=1", "-human=1":
+			human = true
+		case "--human=false", "-human=false", "--human=0", "-human=0":
+			human = false
 		}
 	}
-	return false
+	return human
 }
 
-func (a *App) printUsage(w io.Writer) {
-	_, _ = fmt.Fprint(w, `portus — Puertos del Estado (Portus / SIMO) coastal sea state, tides, wave forecasts, and buoys
+func (a *App) printUsage(w io.Writer) error {
+	_, err := fmt.Fprint(w, `portus — Puertos del Estado (Portus / SIMO) coastal sea state, tides, wave forecasts, and buoys
 
 Usage:
   portus places [--search <text>] [--type puerto|localidad|playa] [--limit <n>] [--human] [--timeout <d>]
   portus status <place> [--type puerto|localidad|playa] [--human] [--timeout <d>]
   portus forecast <place> [--type puerto|localidad|playa] [--days <1..10>] [--human] [--timeout <d>]
-  portus hourly <place> [--type puerto|localidad|playa] [--hours <1..168>] [--human] [--timeout <d>]
+  portus hourly <place> [--type puerto|localidad|playa] [--hours <1..168>] [--all] [--human] [--timeout <d>]
   portus stations [--var WAVE|WIND|SEA_LEVEL|WATER_TEMP|CURRENTS|SALINITY] [--active] [--search <text>] [--limit <n>] [--human] [--timeout <d>]
   portus station <station-id> [--var WAVE,WIND,...] [--human] [--timeout <d>]
   portus mcp
@@ -495,6 +588,8 @@ Usage:
 Notes:
   - Output is JSON by default (stdout); pass --human for terminal tables/summaries.
   - <place> accepts a place name (accent-insensitive) or numeric Portus ID.
-  - Exit codes: 0 OK, 1 upstream/network, 2 usage/validation, 3 not found or ambiguous place.
+  - Forecast and hourly timestamps are reported in explicit UTC.
+  - Exit codes: 0 OK, 1 upstream/network/output error, 2 usage/validation, 3 not found or ambiguous place.
 `)
+	return err
 }
