@@ -1,0 +1,9 @@
+/portus
+/portus.exe
+/dist/
+*.test
+*.out
+.DS_Store
+.idea/
+.vscode/
+*.swp
