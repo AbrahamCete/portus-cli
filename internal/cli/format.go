@@ -213,7 +213,7 @@ func renderStationsHuman(w io.Writer, variable string, stations []portus.Station
 				active,
 				sanitizeText(st.Kind),
 				sanitizeText(st.Network),
-				sanitizeText(st.Name),
+				emptyDash(st.Name),
 			)
 		}
 	}

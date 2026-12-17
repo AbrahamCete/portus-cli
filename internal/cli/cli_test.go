@@ -180,4 +180,57 @@ func TestCLICommandsAndAuditRegressions(t *testing.T) {
 			t.Fatalf("expected ExitUpstream on stdout write failure, got code=%d stderr=%q", code, stderr.String())
 		}
 	})
+
+	t.Run("PR348 upstream errors return exit 1 and stations --active excludes null estado", func(t *testing.T) {
+		errPortus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ubicaciones/":
+				_, _ = w.Write([]byte(`[{"id":17120,"nombre":"Barcelona","tipoUbicacion":"Puerto"}]`))
+			case "/puntosMalla/nearest/Wana/17120":
+				_, _ = w.Write([]byte(`{"id":712018014,"nombre":"Puerto Barcelona","modelo":""}`))
+			case "/estaciones/hist/WAVE":
+				_, _ = w.Write([]byte(`[
+					{"id":1103,"nombre":"Bilbao","estado":0,"disponible":true,"boya":true},
+					{"id":1104,"nombre":"Null Estado","estado":null,"disponible":true,"boya":true},
+					{"id":1105,"nombre":"Missing Estado","disponible":true,"boya":true}
+				]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer errPortus.Close()
+
+		errSimo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/seastate/harbor/17120/extended":
+				_, _ = w.Write([]byte(`{"status":-1,"content":["GENERAL_ERROR"]}`))
+			case "/seastate/harbor/17120/daily_extended":
+				_, _ = w.Write([]byte(`{"1797465600":[{"high_tide1_date":"2026-12-17 10:00:00","high_tide1_level":"0.25","mt_hm0":"0.76"}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer errSimo.Close()
+
+		if code, _, _ := runTestCLI(t, errPortus, errSimo, "status", "17120"); code != ExitUpstream {
+			t.Fatalf("SIMO GENERAL_ERROR must return ExitUpstream (1), got %d", code)
+		}
+		if code, _, _ := runTestCLI(t, errPortus, errSimo, "forecast", "17120", "--human"); code != ExitUpstream {
+			t.Fatalf("unparseable tide date must return ExitUpstream (1), got %d", code)
+		}
+		if code, _, _ := runTestCLI(t, errPortus, errSimo, "hourly", "17120"); code != ExitUpstream {
+			t.Fatalf("empty grid model must return ExitUpstream (1), got %d", code)
+		}
+		code, out, errOut := runTestCLI(t, errPortus, errSimo, "stations", "--var", "WAVE", "--active")
+		if code != ExitOK || errOut != "" {
+			t.Fatalf("stations --active failed: code=%d err=%q", code, errOut)
+		}
+		var resp struct {
+			Count    int              `json:"count"`
+			Stations []portus.Station `json:"stations"`
+		}
+		if err := json.Unmarshal([]byte(out), &resp); err != nil || resp.Count != 1 || resp.Stations[0].ID != 1103 {
+			t.Fatalf("stations --active must exclude null/missing estado, got count=%d stations=%+v err=%v", resp.Count, resp.Stations, err)
+		}
+	})
 }

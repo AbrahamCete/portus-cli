@@ -194,41 +194,42 @@ func containsToken(text, query string) bool {
 	return false
 }
 
-func parseEpochSecondsUTC(raw string) (time.Time, bool) {
+func parseEpochSecondsUTC(raw string) (time.Time, bool, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" || s == "0" || strings.EqualFold(s, "none") {
-		return time.Time{}, false
+	if s == "" || s == "0" || strings.EqualFold(s, "none") || strings.EqualFold(s, "null") {
+		return time.Time{}, false, nil
 	}
 	sec, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || sec <= 0 {
-		return time.Time{}, false
+		return time.Time{}, false, &UpstreamError{Message: fmt.Sprintf("unparseable epoch timestamp %q", raw)}
 	}
-	return time.Unix(sec, 0).UTC(), true
+	return time.Unix(sec, 0).UTC(), true, nil
 }
 
-func parsePortusTimeUTC(raw string) (time.Time, bool) {
+func parsePortusTimeUTC(raw string) (time.Time, bool, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.EqualFold(s, "none") {
-		return time.Time{}, false
+	if s == "" || strings.EqualFold(s, "none") || strings.EqualFold(s, "null") {
+		return time.Time{}, false, nil
 	}
 	layouts := []string{
 		"2006-01-02 15:04:05.000",
 		"2006-01-02 15:04:05.0",
 		"2006-01-02 15:04:05",
+		time.RFC3339Nano,
 		time.RFC3339,
 	}
 	for _, layout := range layouts {
-		if layout == time.RFC3339 {
+		if layout == time.RFC3339 || layout == time.RFC3339Nano {
 			if ts, err := time.Parse(layout, s); err == nil {
-				return ts.UTC(), true
+				return ts.UTC(), true, nil
 			}
 			continue
 		}
 		if ts, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
-			return ts.UTC(), true
+			return ts.UTC(), true, nil
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}, false, &UpstreamError{Message: fmt.Sprintf("unparseable Portus timestamp %q", raw)}
 }
 
 func cleanPlaceholderString(s string) string {
@@ -263,15 +264,18 @@ func normalizeSeaState(place Place, raw rawSimoExtended) (*SeaState, error) {
 		Source: sourceSIMO,
 	}
 	var latest time.Time
-	recordTime := func(rawEpoch string) string {
-		t, ok := parseEpochSecondsUTC(rawEpoch)
+	recordTime := func(component, rawEpoch string) (string, error) {
+		t, ok, err := parseEpochSecondsUTC(rawEpoch)
+		if err != nil {
+			return "", &UpstreamError{Message: fmt.Sprintf("malformed SIMO %s timestamp %q for place %d", component, rawEpoch, place.ID)}
+		}
 		if !ok {
-			return ""
+			return "", nil
 		}
 		if t.After(latest) {
 			latest = t
 		}
-		return t.Format(time.RFC3339)
+		return t.Format(time.RFC3339), nil
 	}
 
 	hasAnyData := false
@@ -286,7 +290,11 @@ func normalizeSeaState(place Place, raw rawSimoExtended) (*SeaState, error) {
 		}
 		state.WaveDirDeg = s.Dmd.Ptr()
 		state.WaveStation = cleanPlaceholderString(s.Station)
-		state.WaveAt = recordTime(s.Date)
+		ts, err := recordTime("swell", s.Date)
+		if err != nil {
+			return nil, err
+		}
+		state.WaveAt = ts
 		if state.WaveHeightM != nil || state.WavePeakPeriodS != nil || state.WaveMeanPeriodS != nil || state.WaveDirDeg != nil {
 			hasAnyData = true
 		}
@@ -299,35 +307,55 @@ func normalizeSeaState(place Place, raw rawSimoExtended) (*SeaState, error) {
 			state.WindDirConvention = WindConventionSIMORaw
 		}
 		state.WindStation = cleanPlaceholderString(w.Station)
-		state.WindAt = recordTime(w.Date)
+		ts, err := recordTime("wind", w.Date)
+		if err != nil {
+			return nil, err
+		}
+		state.WindAt = ts
 		if state.WindSpeedKmh != nil || state.WindDirDeg != nil {
 			hasAnyData = true
 		}
 	}
 	if len(raw.Temperature) > 0 {
 		state.WaterTempC = raw.Temperature[0].Ts.Ptr()
-		state.WaterTempAt = recordTime(raw.Temperature[0].Date)
+		ts, err := recordTime("temperature", raw.Temperature[0].Date)
+		if err != nil {
+			return nil, err
+		}
+		state.WaterTempAt = ts
 		if state.WaterTempC != nil {
 			hasAnyData = true
 		}
 	}
 	if len(raw.AirTemp) > 0 {
 		state.AirTempC = raw.AirTemp[0].Ta.Ptr()
-		state.AirTempAt = recordTime(raw.AirTemp[0].Date)
+		ts, err := recordTime("AirTemp", raw.AirTemp[0].Date)
+		if err != nil {
+			return nil, err
+		}
+		state.AirTempAt = ts
 		if state.AirTempC != nil {
 			hasAnyData = true
 		}
 	}
 	if len(raw.Pressure) > 0 {
 		state.PressureHPa = raw.Pressure[0].Ps.Ptr()
-		state.PressureAt = recordTime(raw.Pressure[0].Date)
+		ts, err := recordTime("pressure", raw.Pressure[0].Date)
+		if err != nil {
+			return nil, err
+		}
+		state.PressureAt = ts
 		if state.PressureHPa != nil {
 			hasAnyData = true
 		}
 	}
 	if len(raw.Salinity) > 0 {
 		state.SalinityPSU = raw.Salinity[0].Sa.Ptr()
-		state.SalinityAt = recordTime(raw.Salinity[0].Date)
+		ts, err := recordTime("salinity", raw.Salinity[0].Date)
+		if err != nil {
+			return nil, err
+		}
+		state.SalinityAt = ts
 		if state.SalinityPSU != nil {
 			hasAnyData = true
 		}
@@ -335,7 +363,11 @@ func normalizeSeaState(place Place, raw rawSimoExtended) (*SeaState, error) {
 	if len(raw.Level) > 0 {
 		state.SeaLevelM = raw.Level[0].Nivel.Ptr()
 		state.SeaLevelStation = cleanPlaceholderString(raw.Level[0].Station)
-		state.SeaLevelAt = recordTime(raw.Level[0].Date)
+		ts, err := recordTime("level", raw.Level[0].Date)
+		if err != nil {
+			return nil, err
+		}
+		state.SeaLevelAt = ts
 		if state.SeaLevelM != nil {
 			state.SeaLevelReference = SeaLevelRefSIMOUnspecified
 			hasAnyData = true
@@ -344,7 +376,11 @@ func normalizeSeaState(place Place, raw rawSimoExtended) (*SeaState, error) {
 	if len(raw.Ocean) > 0 {
 		state.CurrentSpeedCms = raw.Ocean[0].VcMd.Ptr()
 		state.CurrentDirDeg = raw.Ocean[0].DcMd.Ptr()
-		state.CurrentAt = recordTime(raw.Ocean[0].Date)
+		ts, err := recordTime("ocean", raw.Ocean[0].Date)
+		if err != nil {
+			return nil, err
+		}
+		state.CurrentAt = ts
 		if state.CurrentSpeedCms != nil || state.CurrentDirDeg != nil {
 			hasAnyData = true
 		}
@@ -408,14 +444,23 @@ func NormalizeDailyForecast(raw map[string][]RawDailyEntry, maxDays int) ([]Dail
 		dayDate := time.Unix(dk.epoch, 0).UTC().Format("2006-01-02")
 
 		tides := make([]timedTide, 0, 4)
-		addTide := func(kind, rawDate string, level NullableFloat) {
-			ts, ok := parseEpochSecondsUTC(rawDate)
-			if !ok || !level.Valid {
-				return
+		addTide := func(kind, rawDate string, level NullableFloat) error {
+			ts, hasDate, err := parseEpochSecondsUTC(rawDate)
+			if err != nil {
+				return &UpstreamError{Message: fmt.Sprintf("malformed SIMO %s tide timestamp %q for day %s", kind, rawDate, dayDate)}
+			}
+			if !hasDate {
+				if level.Valid {
+					return &UpstreamError{Message: fmt.Sprintf("malformed SIMO %s tide for day %s: level %.3f present without valid timestamp", kind, dayDate, level.Value)}
+				}
+				return nil
+			}
+			if !level.Valid {
+				return &UpstreamError{Message: fmt.Sprintf("malformed SIMO %s tide for day %s: timestamp %q missing valid level", kind, dayDate, rawDate)}
 			}
 			rounded, ok := safeRoundTo(level.Value, 3)
 			if !ok {
-				return
+				return &UpstreamError{Message: fmt.Sprintf("malformed SIMO %s tide level overflow for day %s", kind, dayDate)}
 			}
 			tides = append(tides, timedTide{
 				at: ts,
@@ -425,11 +470,20 @@ func NormalizeDailyForecast(raw map[string][]RawDailyEntry, maxDays int) ([]Dail
 					LevelM:    rounded,
 				},
 			})
+			return nil
 		}
-		addTide("high", e.HighTide1Date, e.HighTide1Level)
-		addTide("high", e.HighTide2Date, e.HighTide2Level)
-		addTide("low", e.LowTide1Date, e.LowTide1Level)
-		addTide("low", e.LowTide2Date, e.LowTide2Level)
+		if err := addTide("high", e.HighTide1Date, e.HighTide1Level); err != nil {
+			return nil, err
+		}
+		if err := addTide("high", e.HighTide2Date, e.HighTide2Level); err != nil {
+			return nil, err
+		}
+		if err := addTide("low", e.LowTide1Date, e.LowTide1Level); err != nil {
+			return nil, err
+		}
+		if err := addTide("low", e.LowTide2Date, e.LowTide2Level); err != nil {
+			return nil, err
+		}
 
 		sort.Slice(tides, func(i, j int) bool { return tides[i].at.Before(tides[j].at) })
 		outTides := make([]TideEvent, len(tides))
@@ -477,8 +531,8 @@ func normalizeHourlyWaves(place Place, pt rawGridPoint, validatedModel string, r
 	}
 	all := make([]timedPoint, 0, len(raw))
 	for i, entry := range raw {
-		ts, ok := parsePortusTimeUTC(entry.Fecha)
-		if !ok {
+		ts, ok, err := parsePortusTimeUTC(entry.Fecha)
+		if err != nil || !ok {
 			return nil, &UpstreamError{Message: fmt.Sprintf("malformed hourly forecast entry %d: invalid timestamp %q", i, entry.Fecha)}
 		}
 		var kind string
@@ -617,21 +671,32 @@ func stationKind(raw rawStation) string {
 	}
 }
 
-func normalizeStation(variable string, raw rawStation) Station {
+func normalizeStation(variable string, raw rawStation) (Station, error) {
 	network := ""
 	if raw.Red != nil {
 		network = strings.TrimSpace(html.UnescapeString(raw.Red.Nombre))
 	}
 	maxAna := ""
-	if ts, ok := parsePortusTimeUTC(raw.MaxFechaAna); ok {
+	ts, ok, err := parsePortusTimeUTC(raw.MaxFechaAna)
+	if err != nil {
+		return Station{}, &UpstreamError{Message: fmt.Sprintf("malformed station %d (%s): invalid maxFechaAna %q", raw.ID, strings.TrimSpace(raw.Nombre), raw.MaxFechaAna)}
+	}
+	if ok {
 		maxAna = ts.Format(time.RFC3339)
+	}
+	var stateCode *int
+	active := false
+	if raw.Estado != nil {
+		v := *raw.Estado
+		stateCode = &v
+		active = v == 0 && raw.Disponible
 	}
 	return Station{
 		ID:                   raw.ID,
 		Name:                 strings.TrimSpace(html.UnescapeString(raw.Nombre)),
 		Variable:             variable,
-		Active:               raw.Estado == 0 && raw.Disponible,
-		StateCode:            raw.Estado,
+		Active:               active,
+		StateCode:            stateCode,
 		Available:            raw.Disponible,
 		Network:              network,
 		Kind:                 stationKind(raw),
@@ -643,19 +708,23 @@ func normalizeStation(variable string, raw rawStation) Station {
 		CadenceMin:           raw.Cadencia.Ptr(),
 		CatalogIncident:      cleanPlaceholderString(raw.Incidencia),
 		CatalogMaxAnalysisAt: maxAna,
-	}
+	}, nil
 }
 
 // NormalizeStationObservation validates scale factors, separates lat/lon metadata
-// from measured readings, rejects overflow/conflicting duplicate readings, and
-// returns *NotFoundError if no usable measured reading remains.
+// from measured readings, rejects overflow/conflicting duplicate readings and
+// unparseable timestamps, and returns *NotFoundError if no usable measured reading remains.
 func NormalizeStationObservation(stationID int, raw RawStationObservation) (*StationObservation, error) {
 	obs := &StationObservation{
 		StationID: stationID,
 		Readings:  make([]StationReading, 0, len(raw.Datos)),
 		Source:    sourcePortus,
 	}
-	if ts, ok := parsePortusTimeUTC(raw.Fecha); ok {
+	ts, ok, err := parsePortusTimeUTC(raw.Fecha)
+	if err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed observation timestamp %q for station %d", raw.Fecha, stationID)}
+	}
+	if ok {
 		obs.ObservedAt = ts.Format(time.RFC3339)
 	}
 

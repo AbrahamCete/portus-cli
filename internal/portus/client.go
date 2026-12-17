@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -35,16 +36,20 @@ const (
 // errRedirectPolicy tags terminal redirect violations so they are never retried (M6, L13).
 var errRedirectPolicy = errors.New("redirect policy violation")
 
+// errLoopbackPolicy tags terminal loopback dial violations so they are never retried.
+var errLoopbackPolicy = errors.New("loopback policy violation")
+
 // Client is a public, keyless HTTP client for Puertos del Estado (Portus & SIMO).
 type Client struct {
-	portusBaseURL string
-	simoBaseURL   string
-	configErr     error
-	httpClient    *http.Client
-	retryDelay    time.Duration
-	cacheTTL      time.Duration
-	userAgent     string
-	nowFunc       func() time.Time
+	portusBaseURL  string
+	simoBaseURL    string
+	configErr      error
+	httpClient     *http.Client
+	loopbackClient *http.Client
+	retryDelay     time.Duration
+	cacheTTL       time.Duration
+	userAgent      string
+	nowFunc        func() time.Time
 
 	mu            sync.Mutex
 	cachedPlaces  []Place
@@ -55,13 +60,55 @@ type Client struct {
 // Option customizes a Client.
 type Option func(*Client)
 
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func isLoopbackHost(host string) bool {
+	if equalFoldASCII(host, "localhost") {
+		return true
+	}
+	if strings.Contains(host, "%") {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
+}
+
 // ValidateBaseURL validates an upstream base URL (absolute http/https, valid host & port,
 // no userinfo/credentials, no query/fragment, no IPv6 zone scopes). When loopbackOnly is
-// true, only localhost, 127.0.0.1, or ::1 are accepted.
+// true, only ASCII localhost, 127.0.0.1, or ::1 are accepted. Scheme and host are
+// canonicalized to lowercase.
 func ValidateBaseURL(name, raw string, loopbackOnly bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", &ValidationError{Message: fmt.Sprintf("%s must not be empty", name)}
+	}
+	if strings.Contains(trimmed, "#") {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: fragment is not allowed in base URL", name)}
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
@@ -74,30 +121,40 @@ func ValidateBaseURL(name, raw string, loopbackOnly bool) (string, error) {
 	if u.Host == "" || u.Hostname() == "" {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: missing host", name)}
 	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: empty port is not allowed", name)}
+	}
+	if strings.Count(u.Host, ":") > 1 && !strings.HasPrefix(u.Host, "[") {
+		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: IPv6 addresses must be enclosed in brackets", name)}
+	}
 	if u.User != nil {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: credentials/userinfo are not allowed in base URL", name)}
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: query and fragment are not allowed in base URL", name)}
 	}
 	if strings.Contains(u.Host, "%") {
 		return "", &ValidationError{Message: fmt.Sprintf("invalid %s: scoped IPv6 zone literals are not allowed", name)}
 	}
-	if p := u.Port(); p != "" {
-		portNum, err := strconv.Atoi(p)
+	host := u.Hostname()
+	port := u.Port()
+	if port != "" {
+		portNum, err := strconv.Atoi(port)
 		if err != nil || portNum < 1 || portNum > 65535 {
 			return "", &ValidationError{Message: fmt.Sprintf("invalid %s: port must be between 1 and 65535", name)}
 		}
 	}
-	if loopbackOnly {
-		host := strings.ToLower(u.Hostname())
-		isLoopback := host == "localhost"
-		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
-			isLoopback = true
-		}
-		if !isLoopback {
-			return "", &ValidationError{Message: fmt.Sprintf("%s only allows loopback hosts (localhost, 127.0.0.1, ::1)", name)}
-		}
+	if loopbackOnly && !isLoopbackHost(host) {
+		return "", &ValidationError{Message: fmt.Sprintf("%s only allows loopback hosts (localhost, 127.0.0.1, ::1)", name)}
+	}
+	u.Scheme = scheme
+	canonHost := strings.ToLower(host)
+	if port != "" {
+		u.Host = net.JoinHostPort(canonHost, port)
+	} else if strings.Contains(canonHost, ":") {
+		u.Host = "[" + canonHost + "]"
+	} else {
+		u.Host = canonHost
 	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
@@ -192,12 +249,67 @@ func NewClient(opts ...Option) *Client {
 		}
 	}
 	if c.httpClient == nil {
-		c.httpClient = &http.Client{}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		c.httpClient = &http.Client{Transport: tr}
 	}
 	// Drive request lifetimes from ctx rather than a shorter fixed http.Client.Timeout.
 	c.httpClient.Timeout = 0
 	c.httpClient.CheckRedirect = sameOriginCheckRedirect
+
+	// Build a dedicated loopback client that disables proxy selection and enforces
+	// loopback-only resolved dial targets for any loopback base URL override.
+	lbClient := *c.httpClient
+	if tr, ok := lbClient.Transport.(*http.Transport); ok && tr != nil {
+		lbTr := tr.Clone()
+		lbTr.Proxy = nil
+		lbTr.DialContext = makeLoopbackDialContext()
+		lbClient.Transport = lbTr
+	}
+	c.loopbackClient = &lbClient
 	return c
+}
+
+func makeLoopbackDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   defaultRequestTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid loopback dial address", errLoopbackPolicy)
+		}
+		if !isLoopbackHost(host) {
+			return nil, fmt.Errorf("%w: blocked non-loopback dial target", errLoopbackPolicy)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, fmt.Errorf("%w: blocked non-loopback IP", errLoopbackPolicy)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("failed to resolve loopback host: %w", err)
+		}
+		var firstErr error
+		for _, ipAddr := range ips {
+			if !ipAddr.IP.IsLoopback() {
+				return nil, fmt.Errorf("%w: loopback host resolved to non-loopback IP", errLoopbackPolicy)
+			}
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			if firstErr == nil {
+				firstErr = derr
+			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("%w: no loopback address available", errLoopbackPolicy)
+	}
 }
 
 func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
@@ -209,6 +321,9 @@ func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	orig := via[0].URL
 	next := req.URL
+	if next.User != nil {
+		return fmt.Errorf("%w: blocked redirect containing credentials", errRedirectPolicy)
+	}
 	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
 		return fmt.Errorf("%w: blocked HTTPS downgrade redirect from %s", errRedirectPolicy, orig.Host)
 	}
@@ -286,7 +401,7 @@ func (c *Client) Places(ctx context.Context) ([]Place, error) {
 		c.mu.Unlock()
 	}
 
-	body, err := c.doRequest(ctx, http.MethodGet, c.portusBaseURL+"/ubicaciones/", "GET /ubicaciones/", nil, false)
+	body, err := c.doRequest(ctx, http.MethodGet, c.portusBaseURL+"/ubicaciones/", "GET /ubicaciones/", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +539,7 @@ func (c *Client) SeaState(ctx context.Context, place Place) (*SeaState, error) {
 	}
 	route := fmt.Sprintf("GET /seastate/%s/%d/extended", seg, place.ID)
 	endpoint := fmt.Sprintf("%s/seastate/%s/%d/extended", c.simoBaseURL, seg, place.ID)
-	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil, true)
+	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -433,9 +548,17 @@ func (c *Client) SeaState(ctx context.Context, place Place) (*SeaState, error) {
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid SIMO sea-state JSON: %v", err), Err: err}
 	}
 	if raw.Status != nil && *raw.Status < 0 {
-		return nil, &NotFoundError{Message: fmt.Sprintf("no sea-state data for place %d (%s)", place.ID, place.Name)}
+		return nil, simoStatusUpstreamError("sea-state", place, *raw.Status, raw.Content)
 	}
 	return normalizeSeaState(place, raw)
+}
+
+func simoStatusUpstreamError(endpoint string, place Place, status int, content []string) error {
+	detail := strings.TrimSpace(strings.Join(content, ", "))
+	if detail != "" {
+		return &UpstreamError{Message: fmt.Sprintf("SIMO %s error for place %d (%s): status %d (%s)", endpoint, place.ID, place.Name, status, detail)}
+	}
+	return &UpstreamError{Message: fmt.Sprintf("SIMO %s error for place %d (%s): status %d", endpoint, place.ID, place.Name, status)}
 }
 
 // DailyForecast fetches multi-day coastal forecast and tides (UTC buckets) from SIMO.
@@ -455,13 +578,13 @@ func (c *Client) DailyForecast(ctx context.Context, place Place, days int) (*Dai
 	}
 	route := fmt.Sprintf("GET /seastate/%s/%d/daily_extended", seg, place.ID)
 	endpoint := fmt.Sprintf("%s/seastate/%s/%d/daily_extended", c.simoBaseURL, seg, place.ID)
-	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil, true)
+	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil)
 	if err != nil {
 		return nil, err
 	}
 	var statusProbe rawSimoStatus
 	if err := json.Unmarshal(body, &statusProbe); err == nil && statusProbe.Status != nil && *statusProbe.Status < 0 {
-		return nil, &NotFoundError{Message: fmt.Sprintf("no daily forecast data for place %d (%s)", place.ID, place.Name)}
+		return nil, simoStatusUpstreamError("daily forecast", place, *statusProbe.Status, statusProbe.Content)
 	}
 	var raw map[string][]RawDailyEntry
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -500,7 +623,7 @@ func (c *Client) HourlyWavesWithOptions(ctx context.Context, place Place, hours 
 
 	nearestRoute := fmt.Sprintf("GET /puntosMalla/nearest/Wana/%d", place.ID)
 	nearestURL := fmt.Sprintf("%s/puntosMalla/nearest/Wana/%d", c.portusBaseURL, place.ID)
-	ptBody, err := c.doRequest(ctx, http.MethodGet, nearestURL, nearestRoute, nil, true)
+	ptBody, err := c.doRequest(ctx, http.MethodGet, nearestURL, nearestRoute, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -509,16 +632,16 @@ func (c *Client) HourlyWavesWithOptions(ctx context.Context, place Place, hours 
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid grid point JSON: %v", err), Err: err}
 	}
 	if pt.ID <= 0 {
-		return nil, &NotFoundError{Message: fmt.Sprintf("no wave forecast grid point found for place %d (%s)", place.ID, place.Name)}
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed grid point response for place %d (%s): missing or invalid id", place.ID, place.Name)}
 	}
 
 	model := strings.TrimSpace(pt.Modelo)
 	if !isSafePathSlug(model) {
-		model = "portus"
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed grid point %d for place %d (%s): missing or invalid model %q", pt.ID, place.ID, place.Name, pt.Modelo)}
 	}
 	predRoute := fmt.Sprintf("GET /predData/%s/WAVE/%d", model, pt.ID)
 	predURL := fmt.Sprintf("%s/predData/%s/WAVE/%d?locale=es", c.portusBaseURL, url.PathEscape(model), pt.ID)
-	predBody, err := c.doRequest(ctx, http.MethodGet, predURL, predRoute, nil, true)
+	predBody, err := c.doRequest(ctx, http.MethodGet, predURL, predRoute, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +650,7 @@ func (c *Client) HourlyWavesWithOptions(ctx context.Context, place Place, hours 
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid hourly wave forecast JSON: %v", err), Err: err}
 	}
 	if len(rawEntries) == 0 {
-		return nil, &NotFoundError{Message: fmt.Sprintf("no hourly wave data available for grid point %d", pt.ID)}
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed hourly wave forecast for grid point %d: empty result", pt.ID)}
 	}
 	return normalizeHourlyWaves(place, pt, model, rawEntries, hours, includePast, c.nowFunc())
 }
@@ -556,7 +679,7 @@ func (c *Client) Stations(ctx context.Context, variable string, activeOnly bool)
 	}
 	route := fmt.Sprintf("GET /estaciones/hist/%s", v)
 	endpoint := fmt.Sprintf("%s/estaciones/hist/%s?locale=es", c.portusBaseURL, url.PathEscape(v))
-	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil, false)
+	body, err := c.doRequest(ctx, http.MethodGet, endpoint, route, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -567,12 +690,18 @@ func (c *Client) Stations(ctx context.Context, variable string, activeOnly bool)
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid stations JSON: %v", err), Err: err}
 	}
+	if len(raw) == 0 {
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed stations catalog for %s: empty result", v)}
+	}
 	stations := make([]Station, 0, len(raw))
 	for _, rs := range raw {
-		if rs.ID <= 0 || strings.TrimSpace(rs.Nombre) == "" {
-			return nil, &UpstreamError{Message: fmt.Sprintf("malformed stations catalog for %s: entry missing id or nombre", v)}
+		if rs.ID <= 0 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("malformed stations catalog for %s: entry missing id", v)}
 		}
-		st := normalizeStation(v, rs)
+		st, err := normalizeStation(v, rs)
+		if err != nil {
+			return nil, err
+		}
 		if activeOnly && !st.Active {
 			continue
 		}
@@ -613,17 +742,20 @@ func (c *Client) StationObservation(ctx context.Context, stationID int, variable
 	}
 	route := fmt.Sprintf("POST /lastData/station/%d", stationID)
 	endpoint := fmt.Sprintf("%s/lastData/station/%d?locale=es", c.portusBaseURL, stationID)
-	body, err := c.doRequest(ctx, http.MethodPost, endpoint, route, payload, true)
+	body, err := c.doRequest(ctx, http.MethodPost, endpoint, route, payload)
 	if err != nil {
 		return nil, err
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, &NotFoundError{Message: fmt.Sprintf("no observation data for station %d", stationID)}
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed station observation response for station %d: empty or null payload", stationID)}
 	}
 	var raw RawStationObservation
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return nil, &UpstreamError{Message: fmt.Sprintf("invalid station observation JSON: %v", err), Err: err}
+	}
+	if raw.Datos == nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("malformed station observation response for station %d: missing datos array", stationID)}
 	}
 	if strings.TrimSpace(raw.Fecha) == "" && len(raw.Datos) == 0 {
 		return nil, &NotFoundError{Message: fmt.Sprintf("no observation data found for station %d", stationID)}
@@ -631,11 +763,16 @@ func (c *Client) StationObservation(ctx context.Context, stationID int, variable
 	return NormalizeStationObservation(stationID, raw)
 }
 
-func (c *Client) doRequest(ctx context.Context, method, rawURL, routeLabel string, reqBody []byte, map404ToNotFound bool) ([]byte, error) {
+func (c *Client) doRequest(ctx context.Context, method, rawURL, routeLabel string, reqBody []byte) ([]byte, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
 		defer cancel()
+	}
+
+	httpCli := c.httpClient
+	if isLoopbackURL(rawURL) && c.loopbackClient != nil {
+		httpCli = c.loopbackClient
 	}
 
 	const maxAttempts = 2
@@ -659,14 +796,17 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL, routeLabel strin
 			req.Header.Set("Content-Type", "application/json")
 		}
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := httpCli.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, &UpstreamError{Message: fmt.Sprintf("request timed out or canceled (%s): %v", routeLabel, ctx.Err()), Err: ctx.Err()}
 			}
-			// Never retry terminal redirect policy violations (M6, L13).
+			// Never retry terminal redirect or loopback policy violations (M6, L13).
 			if errors.Is(err, errRedirectPolicy) {
 				return nil, &UpstreamError{Message: sanitizeURLError(routeLabel, err), Err: errRedirectPolicy}
+			}
+			if errors.Is(err, errLoopbackPolicy) {
+				return nil, &UpstreamError{Message: sanitizeURLError(routeLabel, err), Err: errLoopbackPolicy}
 			}
 			lastErr = &UpstreamError{Message: fmt.Sprintf("network error calling %s: %s", routeLabel, sanitizeURLError(routeLabel, err))}
 			if attempt < maxAttempts {
@@ -694,14 +834,8 @@ func (c *Client) doRequest(ctx context.Context, method, rawURL, routeLabel strin
 			}
 		}
 
-		// Classify terminal 404 and non-5xx client errors at status BEFORE body read/retries (M6).
-		if resp.StatusCode == http.StatusNotFound {
-			_ = resp.Body.Close()
-			if map404ToNotFound {
-				return nil, &NotFoundError{Message: fmt.Sprintf("resource not found (%s)", routeLabel)}
-			}
-			return nil, &UpstreamError{Message: fmt.Sprintf("unexpected HTTP 404 (%s)", routeLabel), StatusCode: resp.StatusCode}
-		}
+		// Classify terminal 4xx client errors at status BEFORE body read/retries (M6).
+		// Neither Portus nor SIMO signals affirmative absence with HTTP 404, so 404 stays UpstreamError.
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			_ = resp.Body.Close()
 			return nil, &UpstreamError{

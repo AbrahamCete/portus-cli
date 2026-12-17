@@ -298,7 +298,7 @@ type Station struct {
 	Name                 string   `json:"name"`
 	Variable             string   `json:"variable"`
 	Active               bool     `json:"active"`
-	StateCode            int      `json:"state_code"`
+	StateCode            *int     `json:"state_code,omitempty"`
 	Available            bool     `json:"available"`
 	Network              string   `json:"network,omitempty"`
 	Kind                 string   `json:"kind,omitempty"`
@@ -468,7 +468,7 @@ type rawStation struct {
 	Nombre             string        `json:"nombre"`
 	Latitud            NullableFloat `json:"latitud"`
 	Longitud           NullableFloat `json:"longitud"`
-	Estado             int           `json:"estado"`
+	Estado             *int          `json:"estado"`
 	Disponible         bool          `json:"disponible"`
 	Red                *rawNetwork   `json:"red"`
 	TipoSensor         string        `json:"tipoSensor"`
