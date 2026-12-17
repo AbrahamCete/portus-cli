@@ -95,7 +95,7 @@ func TestClientEndpointsAndGuards(t *testing.T) {
 			_, _ = w.Write([]byte(`[
 				{"id":17120,"nombre":"Barcelona","tipoUbicacion":"Puerto","latitud":41.35,"longitud":2.17,"region":"Med","subZona":7},
 				{"id":27112,"nombre":"Barcelona","tipoUbicacion":"Localidad","latitud":41.38,"longitud":2.17,"region":"Med","subZona":7},
-				{"id":37149,"nombre":"La Nova Ic&agrave;ria (Barcelona)","tipoUbicacion":"Playa","latitud":41.39,"longitud":2.20,"region":"Med","subZona":7},
+				{"id":37149,"nombre":"La Nova Ic&agrave;ria (Barcelona)","tipoUbicacion":"Playa","latitud":41.39,"longitud":2.20,"region":"NoValid","subZona":7},
 				{"id":32141,"nombre":"A Concha/Espasante","tipoUbicacion":"Playa","latitud":43.72,"longitud":-7.81,"region":"Atl","subZona":21},
 				{"id":12130,"nombre":"A Coruña","tipoUbicacion":"Puerto","latitud":43.36,"longitud":-8.37,"region":"Atl","subZona":21}
 			]`))
@@ -110,7 +110,7 @@ func TestClientEndpointsAndGuards(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":712018014,"nombre":"Puerto Barcelona","modelo":"portus","latitud":41.338,"longitud":2.177,"region":"Med"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/predData/portus/WAVE/712018014":
 			_, _ = w.Write([]byte(`[
-				{"fecha":"2026-12-17 00:00:00.0","tipoDato":"Analisis","datos":[{"nombreParametro":"Hs(m)","variableParametro":"Mar total","valor":"0.25"},{"nombreParametro":"Tp(s)","variableParametro":"Mar total","valor":"4.2"},{"nombreParametro":"Vv(m/s)","variableParametro":"VIENTO","valor":"2.2"}]},
+				{"fecha":"2026-12-17 00:00:00.0","tipoDato":"Analisis","datos":[{"nombreParametro":"Hs(m)","variableParametro":"Mar total","valor":"0.25"},{"nombreParametro":"Dir","variableParametro":"Mar total","valor":"341"},{"nombreParametro":"Tp(s)","variableParametro":"Mar total","valor":"4.2"},{"nombreParametro":"Hs(m)","variableParametro":"Mar de fondo","valor":"0.02"},{"nombreParametro":"Vv(m/s)","variableParametro":"VIENTO","valor":"2.2"}]},
 				{"fecha":"2026-12-17 01:00:00.0","tipoDato":"Prediccion","datos":[{"nombreParametro":"Hs(m)","variableParametro":"Mar total","valor":"0.30"},{"nombreParametro":"Tp(s)","variableParametro":"Mar total","valor":"4.5"}]}
 			]`))
 		default:
@@ -141,10 +141,10 @@ func TestClientEndpointsAndGuards(t *testing.T) {
 		t.Fatalf("accent-insensitive SearchPlaces failed: %+v %v", places, err)
 	}
 
-	// HTML entities from upstream are unescaped and searchable without accents.
+	// HTML entities from upstream are unescaped and searchable without accents; "NoValid" region is stripped.
 	icaria, err := c.SearchPlaces(ctx, "icaria", "playa", 5)
-	if err != nil || len(icaria) != 1 || icaria[0].Name != "La Nova Icària (Barcelona)" {
-		t.Fatalf("HTML entity unescape search failed: %+v %v", icaria, err)
+	if err != nil || len(icaria) != 1 || icaria[0].Name != "La Nova Icària (Barcelona)" || icaria[0].Region != "" {
+		t.Fatalf("HTML entity unescape / NoValid region cleanup failed: %+v %v", icaria, err)
 	}
 
 	// ResolvePlace disambiguates by ID, by type, and reports ambiguity when multiple exact matches exist.
@@ -182,6 +182,9 @@ func TestClientEndpointsAndGuards(t *testing.T) {
 	hourly, err := c.HourlyWaves(ctx, Place{ID: 17120, Name: "Barcelona", Type: PlaceTypeHarbor}, 24)
 	if err != nil || hourly.GridPointID != 712018014 || len(hourly.Hours) != 2 {
 		t.Fatalf("HourlyWaves failed: %+v %v", hourly, err)
+	}
+	if hourly.Hours[0].WaveHeightM == nil || *hourly.Hours[0].WaveHeightM != 0.25 || hourly.Hours[0].SwellHeightM == nil || *hourly.Hours[0].SwellHeightM != 0.02 {
+		t.Fatalf("Mar de fondo must not overwrite Mar total Hs(m): %+v", hourly.Hours[0])
 	}
 
 	stations, err := c.Stations(ctx, "WAVE", true)

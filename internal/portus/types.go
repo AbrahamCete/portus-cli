@@ -232,6 +232,8 @@ type HourlyWavePoint struct {
 	WavePeakPeriodS *float64 `json:"wave_peak_period_s,omitempty"`
 	WaveMeanPeriodS *float64 `json:"wave_mean_period_s,omitempty"`
 	WaveDirDeg      *float64 `json:"wave_dir_deg,omitempty"`
+	SwellHeightM    *float64 `json:"swell_height_m,omitempty"`
+	WindSeaHeightM  *float64 `json:"wind_sea_height_m,omitempty"`
 	WindSpeedMs     *float64 `json:"wind_speed_ms,omitempty"`
 	WindSpeedKmh    *float64 `json:"wind_speed_kmh,omitempty"`
 	WindDirDeg      *float64 `json:"wind_dir_deg,omitempty"`

@@ -97,7 +97,7 @@ func normalizePlace(raw rawPlace) (Place, bool) {
 		RawType:   strings.TrimSpace(raw.TipoUbicacion),
 		Latitude:  raw.Latitud.Ptr(),
 		Longitude: raw.Longitud.Ptr(),
-		Region:    strings.TrimSpace(raw.Region),
+		Region:    cleanPlaceholderString(raw.Region),
 		SubZoneID: raw.SubZona,
 	}, true
 }
@@ -221,7 +221,7 @@ func parsePortusTimestamp(raw string) string {
 func cleanPlaceholderString(s string) string {
 	s = strings.TrimSpace(s)
 	switch strings.ToLower(s) {
-	case "", "none", "null", "n/a":
+	case "", "none", "null", "n/a", "novalid":
 		return ""
 	default:
 		return s
@@ -409,27 +409,42 @@ func normalizeHourlyWaves(place Place, pt rawGridPoint, raw []rawPredEntry, maxH
 			}
 			param := strings.TrimSpace(p.NombreParametro)
 			variable := strings.ToUpper(strings.TrimSpace(p.VariableParametro))
-			switch {
-			case strings.EqualFold(param, "Hs(m)"):
-				v := roundTo(p.Valor.Value, 3)
-				hp.WaveHeightM = &v
-			case strings.EqualFold(param, "Tp(s)"):
-				v := roundTo(p.Valor.Value, 2)
-				hp.WavePeakPeriodS = &v
-			case strings.EqualFold(param, "Tz(s)") || strings.EqualFold(param, "Tm02(s)"):
-				v := roundTo(p.Valor.Value, 2)
-				hp.WaveMeanPeriodS = &v
-			case strings.EqualFold(param, "Vv(m/s)"):
-				ms := roundTo(p.Valor.Value, 2)
-				kmh := roundTo(p.Valor.Value*3.6, 2)
-				hp.WindSpeedMs = &ms
-				hp.WindSpeedKmh = &kmh
-			case strings.EqualFold(param, "Dir"):
-				v := roundTo(p.Valor.Value, 1)
-				if variable == "VIENTO" {
-					hp.WindDirDeg = &v
-				} else {
+			switch variable {
+			case "MAR TOTAL":
+				switch {
+				case strings.EqualFold(param, "Hs(m)"):
+					v := roundTo(p.Valor.Value, 3)
+					hp.WaveHeightM = &v
+				case strings.EqualFold(param, "Tp(s)"):
+					v := roundTo(p.Valor.Value, 2)
+					hp.WavePeakPeriodS = &v
+				case strings.EqualFold(param, "Tz(s)") || strings.EqualFold(param, "Tm02(s)"):
+					v := roundTo(p.Valor.Value, 2)
+					hp.WaveMeanPeriodS = &v
+				case strings.EqualFold(param, "Dir"):
+					v := roundTo(p.Valor.Value, 1)
 					hp.WaveDirDeg = &v
+				}
+			case "MAR DE FONDO":
+				if strings.EqualFold(param, "Hs(m)") {
+					v := roundTo(p.Valor.Value, 3)
+					hp.SwellHeightM = &v
+				}
+			case "MAR DE VIENTO":
+				if strings.EqualFold(param, "Hs(m)") {
+					v := roundTo(p.Valor.Value, 3)
+					hp.WindSeaHeightM = &v
+				}
+			case "VIENTO":
+				switch {
+				case strings.EqualFold(param, "Vv(m/s)"):
+					ms := roundTo(p.Valor.Value, 2)
+					kmh := roundTo(p.Valor.Value*3.6, 2)
+					hp.WindSpeedMs = &ms
+					hp.WindSpeedKmh = &kmh
+				case strings.EqualFold(param, "Dir"):
+					v := roundTo(p.Valor.Value, 1)
+					hp.WindDirDeg = &v
 				}
 			}
 		}

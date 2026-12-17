@@ -64,7 +64,7 @@ func renderPlacesHuman(w io.Writer, places []portus.Place) {
 		_, _ = fmt.Fprintf(w, "%-6d  %-8s  %-6s  %s\n",
 			p.ID,
 			sanitizeText(string(p.Type)),
-			sanitizeText(p.Region),
+			emptyDash(p.Region),
 			sanitizeText(p.Name),
 		)
 	}
